@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(pa-notify VERSION 1.3.0)
+project(pa-notify VERSION 1.7.0)
 
 add_subdirectory(src)
 

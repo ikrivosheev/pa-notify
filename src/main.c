@@ -1,7 +1,6 @@
+#include <gio/gio.h>
 #include <glib.h>
 #include <glib/gprintf.h>
-#include <libnotify/notification.h>
-#include <libnotify/notify.h>
 #include <locale.h>
 #include <math.h>
 #include <pulse/glib-mainloop.h>
@@ -10,9 +9,17 @@
 #include <signal.h>
 
 #define PROGRAM_NAME "pa-notify"
+#ifndef PROGRAM_VERSION
+#define PROGRAM_VERSION "dev"
+#endif
 #define DEFAULT_DEBUG FALSE
-#define URGENCY_DEFAULT NOTIFY_URGENCY_LOW
+#define URGENCY_DEFAULT 0
+#define TIMEOUT_DEFAULT -1
 #define RECONNECT_MAX_ATTEMPT 3u
+
+#define NOTIFICATIONS_NAME "org.freedesktop.Notifications"
+#define NOTIFICATIONS_PATH "/org/freedesktop/Notifications"
+#define NOTIFICATIONS_IFACE "org.freedesktop.Notifications"
 
 typedef struct _Context
 {
@@ -21,7 +28,9 @@ typedef struct _Context
     pa_mainloop_api* api;
     pa_context* context;
     pa_time_event* reconnect_event;
-    NotifyNotification* notification;
+    GDBusConnection* bus;
+    guint name_watch_id;
+    guint32 notify_id;
     gint volume;
     guint reconnect_attempts;
 
@@ -35,11 +44,13 @@ schedule_reconnect(Context* context, const gchar* reason);
 static struct config
 {
     gboolean debug;
+    gboolean version;
     gint timeout;
-    NotifyUrgency urgency;
+    gint urgency;
 } config = {
     DEFAULT_DEBUG,
-    NOTIFY_EXPIRES_DEFAULT,
+    FALSE,
+    TIMEOUT_DEFAULT,
     URGENCY_DEFAULT,
 };
 
@@ -60,6 +71,7 @@ static GOptionEntry option_entries[] = {
       &config.urgency,
       "Notification urgency (0 - low, 1 - normal, 2 - critical)",
       NULL },
+    { "version", 'v', 0, G_OPTION_ARG_NONE, &config.version, "Show version and exit", NULL },
     { NULL }
 };
 
@@ -71,7 +83,9 @@ context_init(Context* context)
     context->api = NULL;
     context->context = NULL;
     context->reconnect_event = NULL;
-    context->notification = notify_notification_new(NULL, NULL, NULL);
+    context->bus = NULL;
+    context->name_watch_id = 0;
+    context->notify_id = 0;
     context->volume = -2;
     context->reconnect_attempts = 0;
 }
@@ -89,9 +103,14 @@ context_free(Context* context)
         context->reconnect_event = NULL;
     }
 
-    if (context->notification) {
-        g_object_unref(context->notification);
-        context->notification = NULL;
+    if (context->name_watch_id) {
+        g_bus_unwatch_name(context->name_watch_id);
+        context->name_watch_id = 0;
+    }
+
+    if (context->bus) {
+        g_object_unref(context->bus);
+        context->bus = NULL;
     }
 
     if (context->pa_loop) {
@@ -104,7 +123,7 @@ context_free(Context* context)
     }
 }
 
-static gchar*
+static const gchar*
 notify_icon(gint volume)
 {
     if (volume < 0) {
@@ -118,59 +137,110 @@ notify_icon(gint volume)
     }
 }
 
-static void
-notification_apply(NotifyNotification* notification,
-                   const gchar* summary,
-                   NotifyUrgency urgency,
-                   const gchar* icon,
-                   gint timeout,
-                   gint volume)
+typedef struct _NotifyCallData
 {
-    notify_notification_update(notification, summary, NULL, icon);
-    notify_notification_set_timeout(notification, timeout);
-    notify_notification_set_urgency(notification, urgency);
-    if (volume >= 0) {
-        GVariant* g_volume = g_variant_new_int32(volume);
-        notify_notification_set_hint(notification, "value", g_volume);
+    Context* context;
+    gint volume;
+} NotifyCallData;
+
+static void
+notify_reply_callback(GObject* source, GAsyncResult* result, gpointer user_data)
+{
+    NotifyCallData* data = (NotifyCallData*)user_data;
+    GError* error = NULL;
+    GVariant* reply;
+
+    reply = g_dbus_connection_call_finish((GDBusConnection*)source, result, &error);
+    if (reply == NULL) {
+        g_warning("Failed to show notification: %s", error->message);
+        g_error_free(error);
+        data->context->notify_id = 0;
     } else {
-        notify_notification_set_hint(notification, "value", NULL);
+        guint32 id = 0;
+        g_variant_get(reply, "(u)", &id);
+        data->context->notify_id = id;
+        data->context->volume = data->volume;
+        g_variant_unref(reply);
     }
+
+    g_free(data);
+}
+
+static void
+notify_message(Context* context, const gchar* summary, const gchar* icon, gint volume)
+{
+    NotifyCallData* data;
+    GVariantBuilder builder;
+
+    data = g_new(NotifyCallData, 1);
+    data->context = context;
+    data->volume = volume;
+
+    g_variant_builder_init(&builder, G_VARIANT_TYPE("(susssasa{sv}i)"));
+    g_variant_builder_add(&builder, "s", PROGRAM_NAME);
+    g_variant_builder_add(&builder, "u", context->notify_id);
+    g_variant_builder_add(&builder, "s", icon);
+    g_variant_builder_add(&builder, "s", summary);
+    g_variant_builder_add(&builder, "s", "");
+    g_variant_builder_open(&builder, G_VARIANT_TYPE("as"));
+    g_variant_builder_close(&builder);
+    g_variant_builder_open(&builder, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&builder, "{sv}", "urgency", g_variant_new_byte((guchar)config.urgency));
+    if (volume >= 0) {
+        g_variant_builder_add(&builder, "{sv}", "value", g_variant_new_int32(volume));
+    }
+    g_variant_builder_close(&builder);
+    g_variant_builder_add(&builder, "i", config.timeout);
+
+    // Async on purpose: a synchronous D-Bus call would block the main loop
+    // for up to 25 seconds if the notification daemon is dying, making
+    // pa-notify ignore SIGTERM/SIGINT during that window (issue #7).
+    g_dbus_connection_call(context->bus,
+                           NOTIFICATIONS_NAME,
+                           NOTIFICATIONS_PATH,
+                           NOTIFICATIONS_IFACE,
+                           "Notify",
+                           g_variant_builder_end(&builder),
+                           G_VARIANT_TYPE("(u)"),
+                           G_DBUS_CALL_FLAGS_NONE,
+                           -1,
+                           NULL,
+                           notify_reply_callback,
+                           data);
+}
+
+static void
+name_vanished_callback(GDBusConnection* connection G_GNUC_UNUSED,
+                       const gchar* name G_GNUC_UNUSED,
+                       gpointer user_data)
+{
+    Context* context = (Context*)user_data;
+
+    // The notification daemon went away (e.g. it was restarted): the stored
+    // notification id is no longer valid, use a fresh one next time.
+    context->notify_id = 0;
 }
 
 static gboolean
-notify_message(Context* context,
-               const gchar* summary,
-               NotifyUrgency urgency,
-               const gchar* icon,
-               gint timeout,
-               gint volume)
+notify_bus_init(Context* context)
 {
     GError* error = NULL;
 
-    notification_apply(context->notification, summary, urgency, icon, timeout, volume);
-    if (notify_notification_show(context->notification, &error)) {
-        return TRUE;
+    context->bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
+    if (context->bus == NULL) {
+        g_warning("Cannot connect to session bus: %s", error->message);
+        g_error_free(error);
+        return FALSE;
     }
 
-    // The notification daemon may have been restarted, which invalidates the
-    // id stored in the reused notification object. Recreate it (fresh id) and
-    // retry once.
-    g_warning("Failed to show notification: %s. Recreating notification and retrying.",
-              error->message);
-    g_error_free(error);
-
-    g_object_unref(context->notification);
-    context->notification = notify_notification_new(NULL, NULL, NULL);
-    notification_apply(context->notification, summary, urgency, icon, timeout, volume);
-
-    error = NULL;
-    if (notify_notification_show(context->notification, &error)) {
-        return TRUE;
-    }
-
-    g_warning("Failed to show notification: %s", error->message);
-    g_error_free(error);
-    return FALSE;
+    context->name_watch_id = g_bus_watch_name_on_connection(context->bus,
+                                                            NOTIFICATIONS_NAME,
+                                                            G_BUS_NAME_WATCHER_FLAGS_NONE,
+                                                            NULL,
+                                                            name_vanished_callback,
+                                                            context,
+                                                            NULL);
+    return TRUE;
 }
 
 static void
@@ -197,10 +267,7 @@ sink_info_callback(pa_context* c G_GNUC_UNUSED,
         }
 
         if (context->volume != volume) {
-            if (notify_message(
-                  context, summery, config.urgency, notify_icon(volume), config.timeout, volume)) {
-                context->volume = volume;
-            }
+            notify_message(context, summery, notify_icon(volume), volume);
         }
     }
 }
@@ -413,7 +480,7 @@ options_init(int argc, char* argv[])
         config.timeout *= 1000;
     }
 
-    if (config.urgency > NOTIFY_URGENCY_CRITICAL || config.urgency < NOTIFY_URGENCY_LOW) {
+    if (config.urgency > 2 || config.urgency < 0) {
         g_warning("Invalid value '%d' for 'urgency' option. Valid values are: 0 (low), 1 (normal), "
                   "2 (critical)",
                   config.urgency);
@@ -433,9 +500,13 @@ main(int argc, char* argv[])
     g_return_val_if_fail(options_init(argc, argv), 1);
     g_info("Options have been initialized");
 
+    if (config.version) {
+        g_printf("pa-notify %s\n", PROGRAM_VERSION);
+        return 0;
+    }
+
     context_init(&context);
-    if (!notify_init(PROGRAM_NAME)) {
-        g_warning("Cannot initialize libnotify");
+    if (!notify_bus_init(&context)) {
         context_free(&context);
         return 1;
     }
@@ -443,7 +514,6 @@ main(int argc, char* argv[])
 
     if (!pa_init(&context)) {
         g_warning("Cannot initialize PulseAudio");
-        notify_uninit();
         context_free(&context);
         return 1;
     }
@@ -453,7 +523,6 @@ main(int argc, char* argv[])
     g_main_loop_run(context.gloop);
     g_info("Stop loop");
 
-    notify_uninit();
     context_free(&context);
 
     return 0;
